@@ -1,14 +1,15 @@
 {
+  "originHash" : "e579567081043cb6bed4fdcf5627388f508a84b5d14f93fc231e20fa9b687eb8",
   "pins" : [
     {
       "identity" : "captur-mobile-ios-sdk",
       "kind" : "remoteSourceControl",
       "location" : "https://gitlab.captur.ai/captur/mobile-sdks/captur-mobile-ios-sdk.git",
       "state" : {
-        "revision" : "0670dcd51da94d7bb300a032677c148e340484b4",
-        "version" : "1.1.0"
+        "revision" : "f3d1bcc60c59213daa2deba501622598609a0143",
+        "version" : "2.0.0"
       }
     }
   ],
-  "version" : 2
+  "version" : 3
 }

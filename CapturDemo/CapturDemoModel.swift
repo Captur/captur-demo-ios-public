@@ -13,9 +13,9 @@ import Combine
 @MainActor
 final class CapturDemoModel: ObservableObject {
     // One Captur instance for the lifetime of the app, set by `initialise()`.
-    // Since SDK 1.0.0, initialisation is async and networked: it fetches the
-    // SDK configuration from Captur, so the device must be online the first
-    // time it succeeds in each app launch.
+    // Initialisation is async and networked: it fetches the SDK configuration
+    // from Captur, so the device must be online the first time it succeeds in
+    // each app launch.
     private var captur: Captur?
 
     // Chosen when the session is prepared; the camera reuses its location.
@@ -25,15 +25,18 @@ final class CapturDemoModel: ObservableObject {
     @Published private(set) var session: CapturSession?
     @Published private(set) var cameraController: CapturCameraController?
 
-    /// Latest `.prediction` — refreshed on every camera frame while capturing.
+    /// Latest prediction — refreshed on every camera frame while capturing.
     @Published private(set) var latestPrediction: CapturPrediction?
 
     /// The capture outcome: image data, decision, and what triggered it.
-    /// Non-nil means a capture finished; uploading or persisting the JPEG
-    /// is the app's job, not the SDK's.
+    /// Non-nil means a capture finished.
     @Published private(set) var finalDecision: CapturFinalDecision?
 
     @Published private(set) var errorMessage: String?
+
+    /// True when the current attempt ended without an image. The shutter then
+    /// starts a new attempt instead of capturing.
+    @Published private(set) var attemptFailed = false
 
     /// True while `prepareSession` runs — the heaviest call (it downloads
     /// the policy model), so the UI shows a spinner for it.
@@ -71,8 +74,6 @@ final class CapturDemoModel: ObservableObject {
                 apiKey: "<YOUR_CAPTUR_API_KEY>"
             )
             isInitialised = true
-        } catch CapturInitialisationError.invalidAPIKey {
-            errorMessage = "Invalid Captur API key."
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -102,18 +103,19 @@ final class CapturDemoModel: ObservableObject {
     }
 
     /// Step 2 — `session.prepareCamera`. Loads the downloaded models and
-    /// returns the controller that `CapturCameraScreen` renders. Every later
-    /// result — live predictions, the final decision, failures — arrives
-    /// through the single event callback passed here.
+    /// returns the controller that `CapturCameraScreen` renders. Live
+    /// predictions arrive through `onPrediction`, and the end of each capture
+    /// attempt through `onAttemptFinished`.
     func prepareCamera() async {
         guard let session else { return }
 
         errorMessage = nil
         latestPrediction = nil
         finalDecision = nil
+        attemptFailed = false
 
         // The SDK checks camera permission but never prompts for it;
-        // without this request it would throw .cameraPermissionUnavailable.
+        // without this request it would throw .cameraPermissionMissing.
         guard await AVCaptureDevice.requestAccess(for: .video) else {
             errorMessage = "Camera access is required."
             return
@@ -122,10 +124,14 @@ final class CapturDemoModel: ObservableObject {
         do {
             cameraController = try await session.prepareCamera(
                 location: useCase.demoLocation,
-                configuration: CapturCameraConfiguration(disableAuto: isAutoCaptureDisabled)
-            ) { [weak self] event in
-                self?.handleCapturEvent(event)
-            }
+                configuration: CapturCameraConfiguration(disableAuto: isAutoCaptureDisabled),
+                onPrediction: { [weak self] result in
+                    self?.handlePrediction(result)
+                },
+                onAttemptFinished: { [weak self] result in
+                    self?.handleAttemptFinished(result)
+                }
+            )
             isCameraPresented = true
         } catch {
             errorMessage = error.localizedDescription
@@ -154,15 +160,22 @@ final class CapturDemoModel: ObservableObject {
             try cameraController.retake()
             latestPrediction = nil
             finalDecision = nil
+            attemptFailed = false
         } catch {
             errorMessage = error.localizedDescription
         }
     }
 
-    /// Manual shutter. The final image and decision arrive through the
-    /// event callback as `.finalDecision`, not as a return value.
+    /// Manual shutter. The final image and decision arrive through
+    /// `onAttemptFinished`, not as a return value.
     func captureImage() async {
         guard let cameraController else { return }
+
+        // After a failed attempt, the shutter starts a new one.
+        if attemptFailed {
+            retake()
+            return
+        }
 
         errorMessage = nil
 
@@ -234,9 +247,9 @@ final class CapturDemoModel: ObservableObject {
     }
 
     /// Ends the flow for good — only the review screen offers this. Clearing
-    /// `cameraController` unmounts `CapturCameraScreen`, and since SDK 0.2.0
-    /// the client must also call `close()` on the controller, which closes
-    /// the session with it. The next attempt starts over with a fresh one.
+    /// `cameraController` unmounts `CapturCameraScreen`, and the app must
+    /// also call `close()` on the controller, which closes the session with
+    /// it. The next attempt starts over with a fresh one.
     func closeSession() async {
         let controller = cameraController
         isCameraPresented = false
@@ -245,29 +258,37 @@ final class CapturDemoModel: ObservableObject {
         latestPrediction = nil
         finalDecision = nil
         errorMessage = nil
+        attemptFailed = false
         await controller?.close()
     }
-    
-    
 
-    /// The single channel for everything the camera reports, delivered on
-    /// the main actor.
-    private func handleCapturEvent(_ event: CapturEvents) {
-        switch event {
-        case .prediction(let prediction):
-            // Per-frame inference while the user frames the photo.
+    /// Live predictions, delivered on the main actor while the camera runs.
+    private func handlePrediction(_ result: Result<CapturPrediction, CapturPredictionError>) {
+        switch result {
+        case .success(let prediction):
             latestPrediction = prediction
 
-        case .finalDecision(let decision):
+        case .failure(.imageCaptureFailed):
+            // A manual capture failed; the attempt continues.
+            errorMessage = CapturPredictionError.imageCaptureFailed.localizedDescription
+
+        case .failure:
+            // A frame couldn't be analysed; analysis continues.
+            break
+        }
+    }
+
+    /// The end of each capture attempt, delivered on the main actor.
+    private func handleAttemptFinished(_ result: Result<CapturFinalDecision, CapturCameraError>) {
+        switch result {
+        case .success(let decision):
             // Capture complete — manual shutter, timeout, or a run of
             // consistently good frames (see decision.trigger).
             finalDecision = decision
 
-        case .failed(let error):
+        case .failure(let error):
             errorMessage = error.localizedDescription
-
-        @unknown default:
-            break
+            attemptFailed = true
         }
     }
 }
