@@ -135,6 +135,13 @@ final class CapturDemoModel: ObservableObject {
             isCameraPresented = true
         } catch {
             errorMessage = error.localizedDescription
+            // These errors end the session; Prepare Session starts a new one.
+            switch error as? CapturCameraControllerError {
+            case .sessionClosed?, .sessionExpired?, .invalidModel?, .modelLoadFailed?:
+                self.session = nil
+            default:
+                break
+            }
         }
     }
 
